@@ -1,0 +1,26 @@
+# Copy to dev.tfvars (git-ignored) and edit. Run: terraform plan -var-file=dev.tfvars
+
+region      = "eu-west-3"
+aws_profile = "cloudshop"
+
+# Verify FIRST that this type is Free Tier eligible for your account:
+#   ./scripts/check-free-tier.sh eu-west-3        (Linux/macOS)
+#   .\scripts\check-free-tier.ps1 -Region eu-west-3   (Windows)
+instance_type  = "t3.small"
+root_volume_gb = 20
+use_elastic_ip = true
+
+# GitHub OIDC deployment role (owner/repo). Leave empty to skip.
+github_repo = "your-github-user/cloudshop"
+
+# The app has NO authentication: restrict web access to your own public IP while testing.
+# (Caddy/Let's Encrypt certificate validation needs port 80 open to the world.)
+web_allowed_cidrs = ["0.0.0.0/0"] # replace with ["YOUR.IP.ADDRESS/32"]
+
+# Optional: SSH. Leave both empty to use SSM Session Manager only (recommended).
+ssh_allowed_cidrs = []
+ssh_public_key    = ""
+
+# Alarms + budget e-mails (confirm the SNS subscription e-mail you will receive).
+alert_email        = "you@example.com"
+monthly_budget_usd = 10

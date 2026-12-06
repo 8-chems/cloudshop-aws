@@ -1,0 +1,110 @@
+# Production-safe base file. Used as-is on EC2 (`-f docker-compose.yml`).
+# Locally, docker-compose.override.yml is merged automatically and adds dev conveniences.
+#
+# Only nginx publishes a port. PostgreSQL has NO published port: it is reachable
+# solely by containers on the internal "app_net" network.
+
+name: cloudshop
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres_container
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [app_net]
+    mem_limit: 256m
+    logging: *default-logging
+
+  backend:
+    image: ${REGISTRY:-cloudshop}/backend:${IMAGE_TAG:-latest}
+    build: ./backend
+    container_name: backend_container
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [app_net]
+    mem_limit: 256m
+    logging: *default-logging
+
+  frontend:
+    image: ${REGISTRY:-cloudshop}/frontend:${IMAGE_TAG:-latest}
+    build: ./frontend
+    container_name: frontend_container
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks: [app_net]
+    mem_limit: 256m
+    logging: *default-logging
+
+  dashboard:
+    image: ${REGISTRY:-cloudshop}/dashboard:${IMAGE_TAG:-latest}
+    build: ./dashboard
+    container_name: dashboard_container
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [app_net]
+    mem_limit: 384m
+    logging: *default-logging
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: nginx_container
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+      dashboard:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks: [app_net]
+    mem_limit: 64m
+    logging: *default-logging
+
+networks:
+  app_net:
+    driver: bridge
+
+volumes:
+  pgdata:

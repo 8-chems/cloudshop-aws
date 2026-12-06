@@ -1,0 +1,163 @@
+name: CD
+
+# Deploys to the EC2 host after CI passes on main.
+#   GitHub OIDC  -> temporary AWS credentials (no access keys stored in GitHub)
+#   Docker build -> push to Amazon ECR
+#   SSM Run Command -> the instance pulls the new images and restarts Compose
+#
+# Required repository VARIABLES (Settings > Secrets and variables > Actions > Variables):
+#   AWS_REGION, AWS_ROLE_ARN, PROJECT_ENV (e.g. cloudshop-dev), INSTANCE_ID, DATA_BUCKET, APP_URL
+# Optional: DOCKER_PLATFORM (linux/amd64 default; linux/arm64 for t4g instances)
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "terraform/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false # never interrupt a running deployment
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  deploy:
+    name: Build, push and deploy
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write # required to request the OIDC token
+      contents: read
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      PROJECT_ENV: ${{ vars.PROJECT_ENV }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check configuration
+        run: |
+          for v in AWS_REGION AWS_ROLE_ARN PROJECT_ENV INSTANCE_ID DATA_BUCKET; do
+            if [ -z "$(printenv "VAR_$v")" ]; then echo "::error::Repository variable $v is not set"; exit 1; fi
+          done
+        env:
+          VAR_AWS_REGION: ${{ vars.AWS_REGION }}
+          VAR_AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          VAR_PROJECT_ENV: ${{ vars.PROJECT_ENV }}
+          VAR_INSTANCE_ID: ${{ vars.INSTANCE_ID }}
+          VAR_DATA_BUCKET: ${{ vars.DATA_BUCKET }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Compute image names
+        id: img
+        run: |
+          echo "prefix=${{ steps.ecr.outputs.registry }}/${PROJECT_ENV}" >> "$GITHUB_OUTPUT"
+          echo "tag=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push backend
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          platforms: ${{ vars.DOCKER_PLATFORM || 'linux/amd64' }}
+          push: true
+          tags: |
+            ${{ steps.img.outputs.prefix }}/backend:${{ steps.img.outputs.tag }}
+            ${{ steps.img.outputs.prefix }}/backend:latest
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build and push frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          platforms: ${{ vars.DOCKER_PLATFORM || 'linux/amd64' }}
+          push: true
+          tags: |
+            ${{ steps.img.outputs.prefix }}/frontend:${{ steps.img.outputs.tag }}
+            ${{ steps.img.outputs.prefix }}/frontend:latest
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      - name: Build and push dashboard
+        uses: docker/build-push-action@v6
+        with:
+          context: dashboard
+          platforms: ${{ vars.DOCKER_PLATFORM || 'linux/amd64' }}
+          push: true
+          tags: |
+            ${{ steps.img.outputs.prefix }}/dashboard:${{ steps.img.outputs.tag }}
+            ${{ steps.img.outputs.prefix }}/dashboard:latest
+          cache-from: type=gha,scope=dashboard
+          cache-to: type=gha,mode=max,scope=dashboard
+
+      - name: Upload deploy bundle to S3
+        id: bundle
+        run: |
+          tar -czf bundle.tgz docker-compose.yml docker-compose.prod.yml docker-compose.https.yml docker scripts
+          KEY="deploy/${{ steps.img.outputs.tag }}.tgz"
+          aws s3 cp bundle.tgz "s3://${{ vars.DATA_BUCKET }}/${KEY}"
+          echo "uri=s3://${{ vars.DATA_BUCKET }}/${KEY}" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy through SSM Run Command
+        id: ssm
+        run: |
+          CMD="set -e; aws s3 cp ${{ steps.bundle.outputs.uri }} /tmp/bundle.tgz --region ${AWS_REGION} && tar -xzf /tmp/bundle.tgz -C /opt/cloudshop && chmod +x /opt/cloudshop/scripts/*.sh && rm /tmp/bundle.tgz && /opt/cloudshop/scripts/deploy.sh ${{ steps.img.outputs.prefix }} ${{ steps.img.outputs.tag }}"
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "${{ vars.INSTANCE_ID }}" \
+            --document-name AWS-RunShellScript \
+            --comment "cloudshop deploy ${{ steps.img.outputs.tag }}" \
+            --timeout-seconds 900 \
+            --parameters "commands=[\"$CMD\"]" \
+            --query Command.CommandId --output text)
+          echo "command_id=$CMD_ID" >> "$GITHUB_OUTPUT"
+
+          # Poll until the command finishes (wait command-executed fails on non-success)
+          STATUS=InProgress
+          for i in $(seq 1 120); do
+            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "${{ vars.INSTANCE_ID }}" --query Status --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in Success|Failed|Cancelled|TimedOut) break ;; esac
+            sleep 8
+          done
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "${{ vars.INSTANCE_ID }}" \
+            --query '{stdout:StandardOutputContent,stderr:StandardErrorContent}' --output text | tail -n 60
+          echo "SSM status: $STATUS"
+          [ "$STATUS" = "Success" ]
+
+      - name: Public health check
+        if: ${{ vars.APP_URL != '' }}
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS -m 10 "${{ vars.APP_URL }}/api/health" && curl -fsS -m 10 -o /dev/null "${{ vars.APP_URL }}/"; then
+              echo; echo "Public endpoint healthy"; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Public health check failed"; exit 1
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Deployment ${{ job.status }}"
+            echo "- Commit: \`${GITHUB_SHA::12}\`"
+            echo "- Images: \`${{ steps.img.outputs.prefix }}/{backend,frontend,dashboard}:${{ steps.img.outputs.tag }}\`"
+            echo "- SSM command: \`${{ steps.ssm.outputs.command_id }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

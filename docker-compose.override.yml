@@ -1,0 +1,9 @@
+# Merged automatically by `docker compose up` on your laptop. NOT used on EC2.
+# Exposes PostgreSQL on localhost only (127.0.0.1) so DBeaver/psql can connect locally.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+  backend:
+    environment:
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}

@@ -1,0 +1,33 @@
+# Optional overlay: replace Nginx by Caddy for automatic HTTPS (Let's Encrypt).
+#   docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+# Requires DOMAIN in .env, a DNS A record to the server, and ports 80 + 443 open.
+services:
+  nginx:
+    profiles: ["disabled"]
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: caddy_container
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+      dashboard:
+        condition: service_healthy
+    networks: [app_net]
+    mem_limit: 64m
+
+volumes:
+  caddy_data:
+  caddy_config:

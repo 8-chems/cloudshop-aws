@@ -1,0 +1,57 @@
+#!/bin/bash
+# First-boot provisioning (runs once, as root, via cloud-init).
+# Log: /var/log/cloudshop-bootstrap.log
+set -euxo pipefail
+exec > >(tee -a /var/log/cloudshop-bootstrap.log) 2>&1
+
+dnf install -y docker git cronie jq
+systemctl enable --now docker
+systemctl enable --now crond
+
+# --- Docker Compose v2 plugin ---
+ARCH=$(uname -m)
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL "https://github.com/docker/compose/releases/download/${compose_version}/docker-compose-linux-$ARCH" \
+  -o /usr/local/lib/docker/cli-plugins/docker-compose
+chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+# --- Swap file (small instances have little RAM) ---
+if [ ! -f /swapfile ]; then
+  fallocate -l ${swap_gb}G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+# --- Application directory ---
+mkdir -p /opt/cloudshop/scripts /opt/cloudshop/backups
+chmod 755 /opt/cloudshop
+
+# --- Secrets: generated ON the server, never stored in Git or Terraform state ---
+if [ ! -f /opt/cloudshop/.env ]; then
+  umask 077
+  cat > /opt/cloudshop/.env <<EOF
+POSTGRES_USER=app_user
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+POSTGRES_DB=app_db
+ADMIN_API_KEY=$(openssl rand -hex 24)
+DASHBOARD_PASSWORD=$(openssl rand -base64 18 | tr -d '/+=')
+CORS_ORIGINS=http://localhost
+LOG_LEVEL=INFO
+SEED_DEMO_DATA=false
+REGISTRY=cloudshop
+IMAGE_TAG=latest
+DOMAIN=
+AWS_REGION=${region}
+BACKUP_S3_BUCKET=${bucket}
+EOF
+fi
+
+# --- Nightly PostgreSQL backup (script arrives with the first deployment) ---
+cat > /etc/cron.d/cloudshop <<'EOF'
+15 3 * * * root [ -x /opt/cloudshop/scripts/backup.sh ] && /opt/cloudshop/scripts/backup.sh >> /var/log/cloudshop-backup.log 2>&1
+EOF
+chmod 644 /etc/cron.d/cloudshop
+
+echo "CloudShop bootstrap finished at $(date -u)"

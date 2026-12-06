@@ -1,0 +1,9 @@
+# Extra file used ON EC2 together with the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# PostgreSQL is bound to the server's loopback interface ONLY (127.0.0.1), so it is
+# unreachable from the internet and from other machines, but an SSH / SSM tunnel can
+# forward it to your laptop (DBeaver). Security-group port 5432 stays closed.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
