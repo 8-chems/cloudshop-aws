@@ -178,7 +178,7 @@ data "aws_iam_policy_document" "github_permissions" {
     resources = ["${var.bucket_arn}/deploy/*"]
   }
 
-   # The command document is AWS-owned and has no tags, so it needs its own statement.
+  # The command document is AWS-owned and has no tags, so it needs its own statement.
   statement {
     sid       = "RunDeployCommandDocument"
     actions   = ["ssm:SendCommand"]
@@ -195,7 +195,7 @@ data "aws_iam_policy_document" "github_permissions" {
       values   = [var.project]
     }
   }
-  
+
   statement {
     sid       = "ReadCommandResult"
     actions   = ["ssm:GetCommandInvocation", "ssm:ListCommandInvocations"]
