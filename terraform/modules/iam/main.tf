@@ -178,20 +178,24 @@ data "aws_iam_policy_document" "github_permissions" {
     resources = ["${var.bucket_arn}/deploy/*"]
   }
 
+   # The command document is AWS-owned and has no tags, so it needs its own statement.
   statement {
-    sid     = "RunDeployCommand"
-    actions = ["ssm:SendCommand"]
-    resources = [
-      "arn:aws:ssm:${data.aws_region.current.name}::document/AWS-RunShellScript",
-      "arn:aws:ec2:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:instance/*",
-    ]
+    sid       = "RunDeployCommandDocument"
+    actions   = ["ssm:SendCommand"]
+    resources = ["arn:aws:ssm:${data.aws_region.current.name}::document/AWS-RunShellScript"]
+  }
+
+  statement {
+    sid       = "RunDeployCommandInstance"
+    actions   = ["ssm:SendCommand"]
+    resources = ["arn:aws:ec2:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:instance/*"]
     condition {
       test     = "StringEquals"
       variable = "ssm:resourceTag/Project"
       values   = [var.project]
     }
   }
-
+  
   statement {
     sid       = "ReadCommandResult"
     actions   = ["ssm:GetCommandInvocation", "ssm:ListCommandInvocations"]
